@@ -51,7 +51,7 @@ async fn main() {
                     eprintln!("Failed to cleanup: {:?}", e);
                     tracing::error!(?e, "Failed to cleanup");
                 }
-                build_failure();
+                system_failure();
             }
         }
         Cmd::Run {
@@ -65,14 +65,20 @@ async fn main() {
                     eprintln!("Failed to cleanup: {:?}", e);
                     tracing::error!(?e, "Failed to cleanup");
                 }
-                build_failure();
+                // Any error escaping run() is ours, not the user's: a genuine
+                // non-zero exit from their CI script is handled inside run()
+                // via build_failure(). Everything else (a reclaimed spot
+                // instance dropping the SSH connection, AWS errors, ...) lands
+                // here and is a system failure, so the runner reports
+                // `runner_system_failure` and `retry:` can re-run the job.
+                system_failure();
             }
         }
         Cmd::Cleanup => {
             if let Err(e) = cleanup().await {
                 eprintln!("Failed to cleanup: {:?}", e);
                 tracing::error!(?e, "Failed to cleanup");
-                build_failure();
+                system_failure();
             }
         }
     }
@@ -98,14 +104,14 @@ fn resource_prefix_from_project_path(project_path: &str) -> Option<String> {
 async fn config() {
     let Ok(project_path) = std::env::var("CUSTOM_ENV_CI_PROJECT_PATH") else {
         eprintln!("CUSTOM_ENV_CI_PROJECT_PATH env var not set");
-        build_failure();
+        system_failure();
     };
     let Some(resource_prefix) = resource_prefix_from_project_path(&project_path) else {
         eprintln!(
             "CUSTOM_ENV_CI_PROJECT_PATH has unexpected format \
              (expected 'org/project' or 'org/group/project', got '{project_path}')"
         );
-        build_failure();
+        system_failure();
     };
     tracing::debug!(
         ?project_path,
@@ -141,7 +147,7 @@ async fn config() {
                 Ok(output) => output,
                 Err(e) => {
                     eprintln!("Failed to get the key pair for {key_name}: {e:?}");
-                    build_failure();
+                    system_failure();
                 }
             };
         tracing::debug!(
@@ -154,7 +160,7 @@ async fn config() {
             .and_then(|kpi| kpi.key_pair_id)
         else {
             eprintln!("Failed to get the key pair ID for {key_name}...");
-            build_failure();
+            system_failure();
         };
 
         let param_name = format!("/ec2/keypair/{key_pair_id}");
@@ -173,20 +179,20 @@ async fn config() {
             Ok(output) => output,
             Err(e) => {
                 eprintln!("Failed to get the private key from {param_name}: {e:?}");
-                build_failure();
+                system_failure();
             }
         };
         tracing::debug!(?get_parameter_output, "Got get_parameter response");
         let Some(private_key) = get_parameter_output.parameter.and_then(|p| p.value) else {
             eprintln!("Failed to get the private key for {key_name}...");
-            build_failure()
+            system_failure()
         };
 
         let pk_path = match std::env::current_dir() {
             Ok(current_dir) => current_dir.join(format!("{resource_prefix}-ci-build.pem")),
             Err(e) => {
                 eprintln!("Failed to get current directory: {e:?}");
-                build_failure();
+                system_failure();
             }
         };
 
@@ -206,7 +212,7 @@ async fn config() {
                 "Failed to write private key to {}: {e:?}",
                 pk_path.display()
             );
-            build_failure();
+            system_failure();
         };
         pk_path.to_path_buf()
     };
@@ -260,7 +266,7 @@ async fn config() {
         .spot_fleet_request_id
     else {
         tracing::error!("Failed to get spot fleet request ID");
-        build_failure();
+        system_failure();
     };
 
     // Once we have the spot fleet request, write it out. No more
@@ -430,13 +436,29 @@ async fn run(script_path: &Path, script_name: &str) -> anyhow::Result<()> {
     tokio::io::copy(&mut tokio::fs::File::open(script_path).await?, &mut stdin).await?;
 
     tracing::debug!(?script_path, "Waiting for process to finish...");
+    // A dropped SSH connection (e.g. the spot instance was reclaimed mid-job)
+    // makes wait() return an Err rather than an exit status; that propagates up
+    // and is reported as a *system* failure by the caller. Only a real exit
+    // status from the remote shell is the user's script result.
     let status = cmd.wait().await?;
-    if let Some(code) = status.code() {
-        std::process::exit(code);
-    } else if !status.success() {
-        build_failure();
+    match status.code() {
+        // The user's CI script ran to completion: 0 is success, anything else
+        // is a genuine job failure. Record the real exit code (so the runner
+        // can honour `allow_failure:`/`retry:` exit_codes) and report a build
+        // failure.
+        Some(0) => Ok(()),
+        Some(code) => {
+            if let Ok(exit_code_file) = std::env::var("BUILD_EXIT_CODE_FILE") {
+                if let Err(e) = std::fs::write(&exit_code_file, code.to_string()) {
+                    tracing::warn!(?e, ?exit_code_file, "Failed to write BUILD_EXIT_CODE_FILE");
+                }
+            }
+            build_failure();
+        }
+        // Killed by a signal without the SSH transport itself dropping (rare,
+        // e.g. an OOM kill of the remote shell): still a build-side failure.
+        None => build_failure(),
     }
-    Ok(())
 }
 
 #[tracing::instrument]
@@ -523,7 +545,9 @@ fn logger(journald: bool) -> std::io::Result<()> {
     Ok(())
 }
 
-// Exit with BUILD_FAILURE_EXIT_CODE if set, otherwise 1.
+// Exit with BUILD_FAILURE_EXIT_CODE if set, otherwise 1. Use this only when the
+// user's CI script itself failed (a non-zero exit from the remote shell): the
+// runner reports it as `script_failure`.
 fn build_failure() -> ! {
     tracing::debug!("Exiting with build failure...");
     let Some(build_failure_exit_code) = std::env::var("BUILD_FAILURE_EXIT_CODE")
@@ -537,6 +561,26 @@ fn build_failure() -> ! {
     };
 
     std::process::exit(build_failure_exit_code);
+}
+
+// Exit with SYSTEM_FAILURE_EXIT_CODE if set, otherwise 1. Use this for *our*
+// infrastructure failures (spot instance reclaimed, lost SSH connection, AWS
+// API errors, missing config, ...) as opposed to the user's CI script failing.
+// The runner reports these as `runner_system_failure` (which `retry:` can
+// match) and automatically retries the `prepare_exec` stage a few times.
+fn system_failure() -> ! {
+    tracing::debug!("Exiting with system failure...");
+    let Some(system_failure_exit_code) = std::env::var("SYSTEM_FAILURE_EXIT_CODE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    else {
+        tracing::warn!(
+            "SYSTEM_FAILURE_EXIT_CODE env var not set/valid, set it to the exit code to use!"
+        );
+        std::process::exit(1);
+    };
+
+    std::process::exit(system_failure_exit_code);
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
